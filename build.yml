@@ -1,0 +1,75 @@
+name: Build APK
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: DrKLO/Telegram
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android SDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Patch device info and API keys
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          def patch(path, pattern, repl):
+              p = pathlib.Path(path)
+              text, n = re.subn(pattern, repl, p.read_text())
+              if n == 0:
+                  raise SystemExit(f"Pattern not found in {path}: {pattern}")
+              p.write_text(text)
+
+          base = "TMessagesProj/src/main/java/org/telegram/"
+          bv = base + "messenger/BuildVars.java"
+          patch(bv, r'APP_ID = \d+', lambda m: "APP_ID = " + os.environ["API_ID"].strip())
+          patch(bv, r'APP_HASH = "[^"]*"', lambda m: 'APP_HASH = "%s"' % os.environ["API_HASH"].strip())
+
+          cm = base + "tgnet/ConnectionsManager.java"
+          fake = ('\n deviceModel = "Android"; systemVersion = "SDK 35";'
+                  ' langCode = "en"; systemLangCode = "en-us"; timezoneOffset = 0;')
+          patch(cm, r'void init\([^)]*String deviceModel[^)]*\)\s*\{', lambda m: m[0] + fake)
+          patch(cm, r'void set(?:System)?LangCode\(String (\w+)[^)]*\)\s*\{',
+                lambda m: m[0] + '\n %s = "en";' % m[1])
+          found = 0
+          for f in pathlib.Path(".").glob("TMessagesProj*/src/*/res/values*/*.xml"):
+              t, n = re.subn(r'(<string name="AppName(?:Beta)?">)[^<]*(</string>)', r'\1AnonGram\2', f.read_text())
+              if n:
+                  f.write_text(t)
+                  found += n
+          if not found:
+              raise SystemExit("AppName not found")
+          PY
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace
+
+      - name: Pack APK with password
+        env:
+          ZIP_PASS: ${{ secrets.ZIP_PASS }}
+        run: |
+          test -n "$ZIP_PASS"
+          find TMessagesProj_App/build/outputs/apk -name '*.apk' -exec zip -j -P "$ZIP_PASS" app.zip {} +
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app.zip
